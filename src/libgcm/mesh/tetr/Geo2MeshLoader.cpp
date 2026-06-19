@@ -2,6 +2,8 @@
 
 #include "libgcm/Engine.hpp"
 
+#include <gmsh.h>
+
 using namespace gcm;
 using std::string;
 using std::find;
@@ -32,12 +34,16 @@ void Geo2MeshLoader::cleanUp() {
 
 string Geo2MeshLoader::getMshFileName(string geoFile)
 {
-    return geoFile + ".tmp.msh";
+    string dir = Engine::getInstance().getOption(Engine::Options::SNAPSHOT_OUTPUT_DIRECTORY);
+    string n = geoFile.substr(geoFile.rfind('/'));
+    return dir + n + ".tmp.msh";
 }
 
 string Geo2MeshLoader::getVtkFileName(string geoFile)
 {
-    return geoFile + ".tmp.vtu";
+    string dir = Engine::getInstance().getOption(Engine::Options::SNAPSHOT_OUTPUT_DIRECTORY);
+    string n = geoFile.substr(geoFile.rfind('/'));
+    return dir + n + ".tmp.vtu";
 }
 
 void Geo2MeshLoader::createMshFile(string fileName, float tetrSize)
@@ -48,33 +54,50 @@ void Geo2MeshLoader::createMshFile(string fileName, float tetrSize)
     {
         if( engine.getRank() != 0 )
         {
-            MPI::COMM_WORLD.Barrier();
+//            MPI::COMM_WORLD.Barrier();
             createdFiles[fileName] = true;
             return;
         }
     }
+
+    LOG_DEBUG("loadGeoScriptFile (" << fileName << "): will mesh with H = " << tetrSize);
+
     /*
      * TODO@ashevtsov: I don't really understand the meaning of all these options, values
      * have been guessed to get a mesh with acceptable tetrahedra sizes.
      * In future need to undestand GMsh meshing algorithms and set these options correctly.
      */
-    LOG_DEBUG("loadGeoScriptFile (" << fileName << "): will mesh with H = " << tetrSize);
-    GmshSetOption("General", "Terminal", 1.0);
-    GmshSetOption("General", "Verbosity", engine.getGmshVerbosity());
-    GmshSetOption("Mesh", "CharacteristicLengthMin", tetrSize);
-    GmshSetOption("Mesh", "CharacteristicLengthMax", tetrSize);
-    GmshSetOption("Mesh", "Optimize", 1.0);
+//    GmshSetOption("General", "Terminal", 1.0);
+//    GmshSetOption("General", "Verbosity", engine.getGmshVerbosity());
+//    GmshSetOption("Mesh", "CharacteristicLengthMin", tetrSize);
+//    GmshSetOption("Mesh", "CharacteristicLengthMax", tetrSize);
+//    GmshSetOption("Mesh", "Optimize", 1.0);
+//
+//    GModel gmshModel;
+//    gmshModel.setFactory ("Gmsh");
+//    gmshModel.readGEO (fileName);
+//    LOG_INFO("Creating mesh using gmsh library");
+//    gmshModel.mesh (3);
+//    gmshModel.writeMSH (getMshFileName(fileName));
 
-    GModel gmshModel;
-    gmshModel.setFactory ("Gmsh");
-    gmshModel.readGEO (fileName);
-    LOG_INFO("Creating mesh using gmsh library");
-    gmshModel.mesh (3);
-    gmshModel.writeMSH (getMshFileName(fileName));
+    // Read .geo file
+    gmsh::initialize();
+    gmsh::open(fileName);
+    gmsh::model::geo::synchronize();
+
+    // Set desired element size
+    gmsh::option::setNumber("Mesh.CharacteristicLengthMin", tetrSize);
+    gmsh::option::setNumber("Mesh.CharacteristicLengthMax", tetrSize);
+
+    // Build and save mesh
+    gmsh::model::mesh::generate(3);
+    gmsh::write(getMshFileName(fileName));
+    gmsh::finalize();
+
     createdFiles[fileName] = true;
 
-    if (engine.getNumberOfWorkers() > 1)
-        MPI::COMM_WORLD.Barrier();
+//    if (engine.getNumberOfWorkers() > 1)
+//        MPI::COMM_WORLD.Barrier();
 }
 
 void Geo2MeshLoader::loadMesh(TetrMeshSecondOrder* mesh, GCMDispatcher* dispatcher, string fileName, float tetrSize)
@@ -114,7 +137,7 @@ void Geo2MeshLoader::loadMesh(TetrMeshSecondOrder* mesh, GCMDispatcher* dispatch
         LOG_DEBUG("Worker 0 completed generating second order mesh");
     }
 
-    MPI::COMM_WORLD.Barrier();
+//    MPI::COMM_WORLD.Barrier();
 
     LOG_DEBUG("Starting reading mesh");
     Vtu2TetrFileReader* reader = new Vtu2TetrFileReader();

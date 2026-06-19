@@ -5,6 +5,7 @@ nbproject/
 *.msh
 *.cas
 *.pyc
+*.csv
 .*
 build
 install
@@ -18,3 +19,8 @@ share/
 Makefile
 mkbuild.sh
 netgen.prof
+*~
+results/*
+*.sif
+tasks/tests/aberration_000_*
+tools/ndt/taskmaker_curve_bug

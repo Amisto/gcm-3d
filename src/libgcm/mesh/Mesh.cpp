@@ -2,6 +2,9 @@
 
 #include "libgcm/node/CalcNode.hpp"
 
+#include <cstdlib>
+#include <ctime>
+
 using namespace gcm;
 using std::string;
 using std::copy;
@@ -12,6 +15,16 @@ using std::unordered_map;
 using std::function;
 
 Mesh::Mesh()
+{
+    INIT_LOGGER("gcm.Mesh");
+    calc = false;
+    nodesNumber = 0;
+    nodesStorageSize = 0;
+    movable = false;
+    srand(time(NULL));
+}
+
+Mesh::Mesh(string _type) : type(_type)
 {
     INIT_LOGGER("gcm.Mesh");
     calc = false;
@@ -127,8 +140,8 @@ void Mesh::preProcess()
     LOG_DEBUG("Preprocessing mesh started.");
     initNewNodes();
     calcMinH();
+	createOutline();
     preProcessGeometry();
-    createOutline();
     LOG_DEBUG("Preprocessing mesh done.");
     logMeshStats();
 }
@@ -235,6 +248,33 @@ void Mesh::setRheology(unsigned char matId, Area* area) {
     }
 }
 
+void Mesh::setRheologyReflective(unsigned char matId, real from, real to, unsigned int bc) {
+    for(int i = 0; i < getNodesNumber(); i++)
+    {
+        CalcNode& node = getNodeByLocalIndex(i);
+        node.setMaterialId( matId );
+        node.setDamageMeasure(
+            to + (rand() % 10000) * ((from - to) / 10000.0)
+        );
+        node.setBorderConditionId(bc);
+    }
+}
+
+void Mesh::setRheologyReflective(unsigned char matId, Area* area, real from, real to, unsigned int bc) {
+    for(int i = 0; i < getNodesNumber(); i++)
+    {
+        CalcNode& node = getNodeByLocalIndex(i);
+        if( area->isInArea(node) )
+        {
+            node.setMaterialId( matId );
+            node.setDamageMeasure(
+                to + (rand() % 10000) * ((from - to) / 10000.0)
+            );
+            node.setBorderConditionId(bc);
+        }
+    }
+}
+
 void Mesh::transfer(float x, float y, float z)
 {
     for(int i = 0; i < getNodesNumber(); i++)
@@ -244,19 +284,19 @@ void Mesh::transfer(float x, float y, float z)
         node.coords[1] += y;
         node.coords[2] += z;
     }
-    if( !isinf(outline.minX) )
+    if( !std::isinf(outline.minX) )
     {
         outline.transfer(x, y, z);
     }
-    if( !isinf(expandedOutline.minX) )
+    if( !std::isinf(expandedOutline.minX) )
     {
         expandedOutline.transfer(x, y, z);
     }
-    if( !isinf(syncedArea.minX) )
+    if( !std::isinf(syncedArea.minX) )
     {
         syncedArea.transfer(x, y, z);
     }
-    if( !isinf(areaOfInterest.minX) )
+    if( !std::isinf(areaOfInterest.minX) )
     {
         areaOfInterest.transfer(x, y, z);
     }
@@ -275,22 +315,25 @@ void Mesh::scale(float x0, float y0, float z0,
         node.coords[1] = (node.coords[1] - y0)*scaleY + y0;
         node.coords[2] = (node.coords[2] - z0)*scaleZ + z0;
     }
-    if( !isinf(outline.minX) )
+    if( !std::isinf(outline.minX) )
     {
         outline.scale(x0, y0, z0, scaleX, scaleY, scaleZ);
     }
-    if( !isinf(expandedOutline.minX) )
+    if( !std::isinf(expandedOutline.minX) )
     {
         expandedOutline.scale(x0, y0, z0, scaleX, scaleY, scaleZ);
     }
-    if( !isinf(syncedArea.minX) )
+    if( !std::isinf(syncedArea.minX) )
     {
         syncedArea.scale(x0, y0, z0, scaleX, scaleY, scaleZ);
     }
-    if( !isinf(areaOfInterest.minX) )
+    if( !std::isinf(areaOfInterest.minX) )
     {
         areaOfInterest.scale(x0, y0, z0, scaleX, scaleY, scaleZ);
     }
+
+    preProcessGeometry();
+
     Engine::getInstance().scaleScene(x0, y0, z0, scaleX, scaleY, scaleZ);
 }
 
@@ -337,14 +380,14 @@ void Mesh::processMaterialFailure(FailureModel* failureModel, const float tau)
     }
 }
 
-void Mesh::applyCorrectors()
+void Mesh::applyCorrectors(float time_step)
 {
     for(int i = 0; i < getNodesNumber(); i++)
     {
         CalcNode& node = getNodeByLocalIndex(i);
         if( node.isLocal() )
         {
-            node.getRheologyMatrix()->applyCorrector(node);
+            node.getRheologyMatrix()->applyCorrector(node, *this, time_step);
         }
     }
 }
@@ -456,19 +499,48 @@ bool Mesh::hasNode(int index)
 
 CalcNode& Mesh::getNode(int index)
 {
-    assert_ge(index, 0 );
-    unordered_map<int, int>::const_iterator itr;
-    itr = nodesMap.find(index);
-    assert_true(itr != nodesMap.end() );
-    return nodes[itr->second];
+    if(USE_FAST_UNSAFE_SEARCH_FOR_NODES) {
+        return nodes[index];
+
+    } else {
+        assert_ge(index, 0);
+
+        // Shortcut: index can almost always be used to get node from vector directly
+        if (index < nodes.size()) {
+            CalcNode &node = nodes[index];
+            if (node.number == index)
+                return node;
+        }
+
+        // If shortcut failed, use slow complete search
+        unordered_map<int, int>::const_iterator itr;
+        itr = nodesMap.find(index);
+        assert_true(itr != nodesMap.end());
+        return nodes[itr->second];
+    }
 }
 
 CalcNode& Mesh::getNewNode(int index) {
-    assert_ge(index, 0 );
-    unordered_map<int, int>::const_iterator itr;
-    itr = nodesMap.find(index);
-    assert_true(itr != nodesMap.end() );
-    return new_nodes[itr->second];
+
+    if(USE_FAST_UNSAFE_SEARCH_FOR_NODES) {
+        return new_nodes[index];
+
+    } else {
+        assert_ge(index, 0);
+
+        // Shortcut: index can almost always be used to get node from vector directly
+        if (index < nodes.size()) {
+            CalcNode &node = new_nodes[index];
+            if (node.number == index)
+                return node;
+        }
+
+        // If shortcut failed, use slow complete search
+        unordered_map<int, int>::const_iterator itr;
+        itr = nodesMap.find(index);
+        assert_true(itr != nodesMap.end());
+        return new_nodes[itr->second];
+    }
 }
 
 CalcNode& Mesh::getNodeByLocalIndex(unsigned int index) {
@@ -520,13 +592,22 @@ void Mesh::defaultNextPartStep(float tau, int stage)
         assert_true(syncedArea.includes( &areaOfInterest ) );
     }
 
+    // OpenMP part: make an array of iterators
+    // Adapted solution from https://stackoverflow.com/questions/10433048/c-openmp-and-non-random-access-stl-containers-a-possible-workaround
+//    unsigned long loop_length = nodesMap.size();
+//    int loop_array[loop_length];
+//    int j = 0;
+//    for( MapIter itr = nodesMap.cbegin(); itr != nodesMap.cend(); ++itr ) {
+//        loop_array[j++] = itr->first;
+//    }
+
     // Border nodes
     LOG_DEBUG("Processing border nodes");
     for( MapIter itr = nodesMap.begin(); itr != nodesMap.end(); ++itr ) {
         int i = itr->first;
         CalcNode& node = getNode(i);
         if( node.isLocal() && node.isBorder() )
-                method->doNextPartStep( node, getNewNode(i), tau, stage, this );
+			method->doNextPartStep( node, getNewNode(i), tau, stage, this );
     }
 
     // Inner nodes
@@ -537,13 +618,20 @@ void Mesh::defaultNextPartStep(float tau, int stage)
         if( node.isLocal() && node.isInner() )
                 method->doNextPartStep( node, getNewNode(i), tau, stage, this );
     }
+}
 
-    // Copy values
-    LOG_DEBUG("Copying values");
+void Mesh::copyValues() {
+	LOG_DEBUG("Copying values");
     for( MapIter itr = nodesMap.begin(); itr != nodesMap.end(); ++itr ) {
         int i = itr->first;
         CalcNode& node = getNode(i);
         if( node.isLocal() )
+        {
             memcpy( node.values, getNewNode(i).values, VALUES_NUMBER * sizeof(float) );
+            node.e[0] = getNewNode(i).e[0];
+            node.e[1] = getNewNode(i).e[1];
+            node.e[2] = getNewNode(i).e[2];
+
+        }
     }
 }

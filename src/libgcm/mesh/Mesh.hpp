@@ -17,6 +17,9 @@
 #define STORAGE_OVERCOMMIT_RATIO 1.0
 #define STORAGE_ONDEMAND_GROW_RATE 1.25
 
+#define USE_FAST_UNSAFE_SEARCH_FOR_NODES false
+#define USE_FAST_UNSAFE_SEARCH_FOR_TETRS false
+
 
 typedef std::unordered_map<int, int>::const_iterator MapIter;
 
@@ -84,6 +87,8 @@ namespace gcm {
          */
         Mesh();
         // See http://stackoverflow.com/questions/461203/when-to-use-virtual-destructors
+        Mesh(std::string _type);
+
         virtual ~Mesh();
 
 
@@ -112,7 +117,8 @@ namespace gcm {
          * Returns pre-calculated minumum h
          */
         virtual float getMinH() = 0;
-
+		
+		virtual float getAvgH() = 0;
         /*
          * Performs mesh pre-processing
          * It is called
@@ -230,6 +236,9 @@ namespace gcm {
 		void setContactCondition(Area* area, unsigned int num);
         void setRheology(unsigned char matId);
         void setRheology(unsigned char matId, Area* area);
+        void setRheologyReflective(unsigned char matId, real from, real to, unsigned int bc);
+        void setRheologyReflective(unsigned char matId, Area* area, real from, real to, unsigned int bc);
+
 
         virtual void transfer(float x, float y, float z);
 		void scale(float x0, float y0, float z0, 
@@ -239,13 +248,14 @@ namespace gcm {
         void clearNodesState();
         void processStressState();
         void processMaterialFailure(FailureModel* failureModel, const float tau);
-        void applyCorrectors();
+        void applyCorrectors(float time_step);
         virtual void moveCoords(float tau);
 
         float getMaxEigenvalue();
         float getMaxPossibleTimeStep();
 
         void defaultNextPartStep(float tau, int stage);
+		void copyValues();
     };
 
     /*

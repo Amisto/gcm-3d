@@ -6,7 +6,7 @@
 #include <tuple>
 #include <stdexcept>
 #include <vector>
-#include <mpi.h>
+//#include <mpi.h>
 #include <limits>
 #include <functional>
 
@@ -30,6 +30,9 @@
 #include "libgcm/failure/DebugFailureModel.hpp"
 #include "libgcm/failure/HashinFailureModel.hpp"
 #include "libgcm/failure/TsaiHillFailureModel.hpp"
+#include "libgcm/failure/HoffmanFailureModel.hpp"
+#include "libgcm/failure/LaRC03FailureModel.hpp"
+#include "libgcm/failure/LaRC04FailureModel.hpp"
 #include "libgcm/failure/TsaiWuFailureModel.hpp"
 #include "libgcm/failure/DruckerPragerFailureModel.hpp"
 #include "libgcm/failure/PuckFailureModel.hpp"
@@ -48,12 +51,16 @@
 #include "libgcm/Body.hpp"
 #include "libgcm/util/Singleton.hpp"
 
+#include "Plugin.hpp"
+
 #define CONTACT_THRESHOLD_BY_AVG_H 0
 #define CONTACT_THRESHOLD_BY_MAX_LT 1
 #define CONTACT_THRESHOLD_FIXED 2
 
 namespace gcm
 {
+	class ContactCalculator;
+	class ContactCondition;
     /*
      * Main class to operate calculation scene.
      */
@@ -66,6 +73,7 @@ namespace gcm
             Options();
          public:
             const static std::string SNAPSHOT_OUTPUT_PATH_PATTERN;
+            const static std::string SNAPSHOT_OUTPUT_DIRECTORY;
         };
 
     friend class Singleton;
@@ -74,8 +82,8 @@ namespace gcm
         /*
          * Process rank in MPI communicator.
          */
-        int rank;
-        int numberOfWorkers;
+//        int rank;
+//        int numberOfWorkers;
         /*
          * Numerical methods
          */
@@ -128,6 +136,8 @@ namespace gcm
         int numberOfSnaps;
         int stepsPerSnap;
 
+        double targetTime;
+
         bool meshesMovable;
 
         AABB scene;
@@ -162,6 +172,14 @@ namespace gcm
          * Destructor.
          */
         ~Engine();
+		
+		/**
+		 * Decide what collision detector to use:
+		 * When all meshes are cubic, use static
+         */
+		void determineTypeOfCollisionDetector();
+
+        std::vector<gcm::Plugin*> plugins;
 
     public:
         void clear();
@@ -265,8 +283,9 @@ namespace gcm
         void setCurrentTime(float time);
         void syncNodes();
         void syncOutlines();
-        void calculate();
+        void calculate(bool save_snapshots = true);
         void setNumberOfSnaps(int number);
+        void setTargetTime(double T);
         void setStepsPerSnap(int number);
         AABB getScene();
         void setScene(AABB src);
@@ -299,6 +318,9 @@ namespace gcm
         void setOption(std::string option, std::string value);
         const std::string& getOption(std::string option) const;
         bool hasOption(std::string option) const;
+
+        void loadPlugin(std::string name);
+        const std::vector<Plugin*> getPlugins() const;
     };
 }
 

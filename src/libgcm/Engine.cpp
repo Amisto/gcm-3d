@@ -8,18 +8,30 @@
 #include "libgcm/calc/border/FixedBorderCalculator.hpp"
 #include "libgcm/calc/border/FreeBorderCalculator.hpp"
 #include "libgcm/calc/border/SmoothBorderCalculator.hpp"
+#include "libgcm/calc/border/ConsumingBorderCalculator.hpp"
 #include "libgcm/calc/contact/SlidingContactCalculator.hpp"
+#include "libgcm/calc/contact/SlidingNaiveContactCalculator.hpp"
 #include "libgcm/calc/contact/AdhesionContactCalculator.hpp"
+#include "libgcm/calc/contact/AdhesionNaiveContactCalculator.hpp"
+#include "libgcm/calc/border/ConsumingNaiveBorderCalculator.hpp"
+#include "libgcm/calc/border/FreeNaiveBorderCalculator.hpp"
+#include "libgcm/calc/border/ExternalForceNaiveCalculator.hpp"
+#include "libgcm/calc/contact/ClosedFractureContactCalculator.hpp"
+#include "libgcm/calc/contact/OpenFractureContactCalculator.hpp"
 #include "libgcm/calc/contact/AdhesionContactDestroyCalculator.hpp"
+#include "libgcm/calc/contact/AdhesionNaiveContactDestroyCalculator.hpp"
 #include "libgcm/util/forms/StepPulseForm.hpp"
 #include "libgcm/rheology/DummyRheologyCalculator.hpp"
-#include "libgcm/BruteforceCollisionDetector.hpp"
 #include "Engine.hpp"
+#include "launcher/loaders/mesh/BasicCubicMeshLoader.hpp"
+#include "launcher/loaders/mesh/RectangularCutCubicMeshLoader.hpp"
+#include "libgcm/BruteforceCollisionDetector.hpp"
 
 #include <ctime>
 #include <cstdio>
 #include <exception>
 #include <gsl/gsl_errno.h>
+#include <dlfcn.h>
 
 using namespace gcm;
 using std::string;
@@ -30,6 +42,7 @@ using std::function;
 using std::exception;
 
 const std::string Engine::Options::SNAPSHOT_OUTPUT_PATH_PATTERN = "SNAPSHOT_OUTPUT_PATH_PATTERN";
+const std::string Engine::Options::SNAPSHOT_OUTPUT_DIRECTORY = "SNAPSHOT_OUTPUT_DIRECTORY";
 
 void GSLErrorHandler(const char * reason, const char * file,  int line,  int gsl_errno)
 {
@@ -40,8 +53,8 @@ Engine::Engine()
 {
     gsl_set_error_handler(GSLErrorHandler);
 
-    rank = MPI::COMM_WORLD.Get_rank();
-    numberOfWorkers = MPI::COMM_WORLD.Get_size();
+//    rank = MPI::COMM_WORLD.Get_rank();
+//    numberOfWorkers = MPI::COMM_WORLD.Get_size();
     // get logger
     INIT_LOGGER("gcm.Engine");
     LOG_DEBUG("GCM engine created");
@@ -64,6 +77,9 @@ Engine::Engine()
     registerFailureModel( new DebugFailureModel() );
     registerFailureModel( new HashinFailureModel() );
     registerFailureModel( new TsaiHillFailureModel() );
+    registerFailureModel( new HoffmanFailureModel() );
+    registerFailureModel( new LaRC03FailureModel() );
+    registerFailureModel( new LaRC04FailureModel() );
     registerFailureModel( new TsaiWuFailureModel() );
     registerFailureModel( new DruckerPragerFailureModel() );
     registerFailureModel( new PuckFailureModel() );
@@ -75,9 +91,18 @@ Engine::Engine()
     registerBorderCalculator( new FixedBorderCalculator() );
     registerBorderCalculator( new FreeBorderCalculator() );
     registerBorderCalculator( new SmoothBorderCalculator() );
+    registerBorderCalculator( new ConsumingBorderCalculator() );
+    registerBorderCalculator( new ConsumingNaiveBorderCalculator() );
+    registerBorderCalculator( new FreeNaiveBorderCalculator() );
+    registerBorderCalculator( new ExternalForceNaiveCalculator() );
     registerContactCalculator( new SlidingContactCalculator() );
     registerContactCalculator( new AdhesionContactCalculator() );
     registerContactCalculator( new AdhesionContactDestroyCalculator() );
+    registerContactCalculator( new AdhesionNaiveContactDestroyCalculator() );
+    registerContactCalculator( new AdhesionNaiveContactCalculator() );
+    registerContactCalculator( new SlidingNaiveContactCalculator() );
+    registerContactCalculator( new ClosedFractureContactCalculator() );
+	registerContactCalculator( new OpenFractureContactCalculator() );
     LOG_DEBUG("Registering default border condition");
     // Failsafe border condition
     addBorderCondition( new BorderCondition( NULL, new StepPulseForm(-1, -1), getBorderCalculator("SmoothBorderCalculator") ) );
@@ -98,6 +123,7 @@ Engine::Engine()
     timeStepMultiplier = 1.0;
     numberOfSnaps = 0;
     stepsPerSnap = 1;
+    targetTime = 0.0;
     contactThresholdType = CONTACT_THRESHOLD_BY_AVG_H;
     contactThresholdFactor = 1.0;
     meshesMovable = true;
@@ -138,17 +164,20 @@ void Engine::cleanUp()
     //delete vtkSnapshotWriter;
     //delete vtkDumpWriter;
     delete colDet;
+    for (auto plugin: plugins)
+        delete plugin;
+    plugins.clear();
     LOG_INFO("Clean up done");
 }
 
 int Engine::getRank()
 {
-    return rank;
+    return 0;//rank;
 }
 
 int Engine::getNumberOfWorkers()
 {
-    return numberOfWorkers;
+    return 1;//numberOfWorkers;
 }
 
 void Engine::setTimeStep(float dt)
@@ -498,20 +527,21 @@ void Engine::doNextStepStages(const float time_step)
 {
     // FIXME - hardcoded name
     NumericalMethod *method = getNumericalMethod("InterpolationFixedAxis");
+	int* randomPermutation = generateRandomPermutation(method->getNumberOfStages());
     for( int j = 0;  j < method->getNumberOfStages(); j++ )
     {
-        LOG_DEBUG("Doing stage " << j);
+        LOG_DEBUG("Doing stage " << randomPermutation[j] << " that goes " << 
+		           j << "-th in the random sequence of stages");
         LOG_DEBUG("Syncing remote nodes");
         dataBus->syncNodes(time_step);
         LOG_DEBUG("Syncing remote nodes done");
 
-        for( unsigned int i = 0; i < bodies.size(); i++ )
-        {
+        for( unsigned int i = 0; i < bodies.size(); i++ ) {
             Mesh* mesh = bodies[i]->getMeshes();
             LOG_DEBUG( "Doing calculations for mesh " << mesh->getId() );
             try
             {
-                mesh->doNextPartStep(time_step, j);
+                mesh->doNextPartStep(time_step, randomPermutation[j]);
             }
             catch (Exception& e)
             {
@@ -519,10 +549,12 @@ void Engine::doNextStepStages(const float time_step)
                 throw;
             }
             LOG_DEBUG( "Mesh calculation done" );
-            LOG_DEBUG( "Applying correctors for mesh " << mesh->getId() );
-            mesh->applyCorrectors();
-            LOG_DEBUG( "Applying correctors done" );
         }
+		for( unsigned int i = 0; i < bodies.size(); i++ ) {
+            Mesh* mesh = bodies[i]->getMeshes();
+            LOG_DEBUG( "Copying values in mesh " << mesh->getId() );
+			mesh->copyValues();
+		}
         LOG_DEBUG( "Stage done" );
     }
     LOG_DEBUG("Step done");
@@ -533,6 +565,9 @@ void Engine::doNextStepAfterStages(const float time_step) {
     {
         RheologyCalculator* rc = getRheologyCalculator( bodies[i]->getRheologyCalculatorType() );
         Mesh* mesh = bodies[i]->getMeshes();
+		LOG_DEBUG("Applying correctors for mesh " << mesh->getId());
+		mesh->applyCorrectors(time_step);
+		LOG_DEBUG("Applying correctors done");
         LOG_DEBUG( "Applying rheology for mesh " << mesh->getId() );
         mesh->applyRheology(rc);
         LOG_DEBUG( "Applying rheology done" );
@@ -579,46 +614,72 @@ void Engine::syncOutlines() {
     LOG_DEBUG("Syncing outlines");
 }
 
-void Engine::calculate()
-{
+void Engine::determineTypeOfCollisionDetector() {
+	bool useStaticCollisionDetector = true;
+	for( unsigned int i = 0; i < bodies.size(); i++ ) {
+		Mesh* mesh = bodies[i]->getMeshes();
+		if( !( (mesh->getType() == launcher::BasicCubicMeshLoader::MESH_TYPE) ||
+		       (mesh->getType() == launcher::RectangularCutCubicMeshLoader::MESH_TYPE) ) )
+			useStaticCollisionDetector = false;
+	}
+//	if( useStaticCollisionDetector )
+//		colDet->set_static(true);
+}
+
+void Engine::calculate(bool save_snapshots) {
     // We set time step once and do not change it during calculation
     // float tau = calculateRecommendedTimeStep();
     // setTimeStep( tau );
 
+    determineTypeOfCollisionDetector();
+
     auto startTime = std::time(nullptr);
 
-    for( int i = 0; i < numberOfSnaps; i++ )
-    {
-        snapshotTimestamps.push_back(getCurrentTime());
-        createSnapshot(i);
-        for( int j = 0; j < stepsPerSnap; j++ )
+    int i = 0;
+    // numberOfSnaps > 0 : 'traditional' mode when we set number of snapshots and get a series of snapshots
+    // numberOfSnaps == 0 : we are interested in the state defined as physical targetTime
+    while ((numberOfSnaps > 0 && i < numberOfSnaps) || (numberOfSnaps == 0 && currentTime < targetTime)) {
+        if (save_snapshots) {
+            snapshotTimestamps.push_back(getCurrentTime());
+            createSnapshot(i);
+        }
+        for (int j = 0; j < stepsPerSnap; j++) {
             doNextStep();
-
-        if (i == numberOfSnaps -1)
-        {
-            LOG_INFO("Calculation done");
-            break;
+            for (auto plugin: plugins)
+                plugin->onCalculationStepDone();
         }
 
-        auto currentTime = std::time(nullptr);
-        auto diff = std::difftime(currentTime, startTime);
+        if(numberOfSnaps > 0) {
+            if (i == numberOfSnaps - 1) {
+                LOG_INFO("Calculation done");
+                break;
+            }
 
-        diff = diff / (i+1) * (numberOfSnaps-i-1);
+            auto currentTime = std::time(nullptr);
+            auto diff = std::difftime(currentTime, startTime);
 
-        uint hours = std::floor(diff/3600);
-        diff -= hours*3600;
-        uint minutes = std::floor(diff/60);
-        uint seconds = diff-minutes*60;
+            diff = diff / (i + 1) * (numberOfSnaps - i - 1);
 
-        char eta[30];
-        sprintf(eta, "%02d:%02d:%02d", hours, minutes, seconds);
+            uint hours = std::floor(diff / 3600);
+            diff -= hours * 3600;
+            uint minutes = std::floor(diff / 60);
+            uint seconds = diff - minutes * 60;
 
-        LOG_INFO("Estimated time of calculation completion: " << eta);
+            char eta[30];
+            sprintf(eta, "%02d:%02d:%02d", hours, minutes, seconds);
+
+            LOG_INFO("Estimated time of calculation completion: " << eta);
+        }
+
+        i++;
     }
 
-    snapshotTimestamps.push_back(getCurrentTime());
-    createSnapshot(numberOfSnaps);
-    createDump(numberOfSnaps);
+    int last_idx = numberOfSnaps > 0 ? numberOfSnaps : i;
+    if (save_snapshots) {
+        snapshotTimestamps.push_back(getCurrentTime());
+        createSnapshot(last_idx);
+        createDump(last_idx);
+    }
 }
 
 float Engine::calculateRecommendedTimeStep()
@@ -641,10 +702,10 @@ float Engine::calculateRecommendedContactTreshold(float tau)
     {
         for( int j = 0; j < getNumberOfBodies(); j++ )
         {
-            TetrMeshSecondOrder* mesh = (TetrMeshSecondOrder*)getBody(j)->getMeshes();
+            Mesh* mesh = getBody(j)->getMeshes();
             float h = mesh->getAvgH();
-            if( h < threshold )
-                threshold = h;
+            if( h < threshold * 4.0 )
+                threshold = h / 4.0;
         }
     }
     // Threshold depends on max lambda * tau
@@ -674,7 +735,7 @@ void Engine::createSnapshot(int number)
         Mesh* mesh = getBody(j)->getMeshes();
         if( mesh->getNumberOfLocalNodes() != 0 )
         {
-            LOG_INFO( "Creating snapshot for mesh '" << mesh->getId() << "'" );
+            LOG_INFO( "Creating snapshot " << number << " for mesh '" << mesh->getId() << "'" );
             auto snapName = mesh->snapshot(number);
             snapshots.push_back(make_tuple(number, mesh->getId(), snapName));
         }
@@ -703,6 +764,11 @@ void Engine::setNumberOfSnaps(int number) {
 
 void Engine::setStepsPerSnap(int number) {
     stepsPerSnap = number;
+}
+
+void Engine::setTargetTime(double T) {
+    targetTime = T;
+    numberOfSnaps = 0;
 }
 
 DataBus* Engine::getDataBus() {
@@ -846,4 +912,26 @@ const string& Engine::getOption(string option) const
 bool Engine::hasOption(string option) const
 {
     return options.find(option) != options.end();
+}
+
+
+void Engine::loadPlugin(std::string name) {
+#if CONFIG_ENABLE_PLUGINS
+    LOG_INFO("Loading plugin: " << name);
+    void* handle = dlopen(("libgcm_" + name + ".so").c_str(), RTLD_LAZY);
+    if (!handle)
+        THROW_INVALID_ARG("Plugin not found: " + string(dlerror()));
+
+    auto init = reinterpret_cast<gcm_plugin_create_t>(dlsym(handle, "gcm_plugin_create"));
+    if (!init)
+        THROW_INVALID_ARG("Can't load plugin " + name + ": " + dlerror());
+
+    plugins.push_back(init(this));
+#else
+    THROW_UNSUPPORTED("Plugins are not supported in this build");
+#endif
+}
+
+const vector<Plugin*> Engine::getPlugins() const {
+    return plugins;
 }

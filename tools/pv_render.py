@@ -1,4 +1,4 @@
-#!/bin/env python2
+#!/usr/bin/env python
 
 import sys
 import libxml2
@@ -266,7 +266,7 @@ def render_all(args, task, snapshotsList):
         logger.info('Processing render config (%s)' % rc.prop('id'))
         for snaps in snapshotsList:
             cmd = [
-                '/bin/env',
+                '/usr/bin/env',
                 'pvbatch', '--use-offscreen-rendering',
                 sys.argv[0],
                 '--task', args.task,

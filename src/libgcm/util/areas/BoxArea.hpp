@@ -9,8 +9,8 @@ namespace gcm {
 	public:
 		~BoxArea();
 		BoxArea( float _minX, float _maxX, float _minY, float _maxY, float _minZ, float _maxZ );
-		bool isInArea( Node& cur_node );
-	private:
+		bool isInArea(const Node& cur_node ) const;
+
 		float minX, maxX;
 		float minY, maxY;
 		float minZ, maxZ;

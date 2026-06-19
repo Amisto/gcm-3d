@@ -28,7 +28,7 @@ MaterialPtr launcher::MaterialLoader::loadIsotropic(const xml::Node& desc, Mater
     real la = lexical_cast<real>(desc.getChildByName("la").getTextContent());
     real mu = lexical_cast<real>(desc.getChildByName("mu").getTextContent());
 
-    if (la <= 0.0 || mu <= 0.0 || rho <= 0.0 )
+    if (la < 0.0 || mu < 0.0 || rho < 0.0 )
         THROW_INVALID_INPUT("Seems xml snippet does not contain valid rheology parameters.");
     
     return makeMaterialPtr(name, rho, la, mu, plasticityProps, fp);

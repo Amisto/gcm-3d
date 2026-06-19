@@ -7,6 +7,7 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/filesystem.hpp>
 
+#include "launcher/util/helpers.hpp"
 #include "launcher/loaders/material/MaterialLoader.hpp"
 #include "launcher/loaders/mesh/Geo2MeshLoader.hpp"
 #include "launcher/loaders/mesh/Msh2MeshLoader.hpp"
@@ -14,14 +15,15 @@
 #include "launcher/loaders/mesh/Vtu2MeshLoader.hpp"
 #include "launcher/loaders/mesh/Vtu2MeshZoneLoader.hpp"
 #include "launcher/loaders/mesh/MarkeredMeshGeoLoader.hpp"
-#include "launcher/loaders/mesh/CubicMeshLoader.hpp"
+#include "launcher/loaders/mesh/BasicCubicMeshLoader.hpp"
+#include "launcher/loaders/mesh/RectangularCutCubicMeshLoader.hpp"
 #include "launcher/util/FileFolderLookupService.hpp"
 
-#include "libgcm/util/areas/BoxArea.hpp"
-#include "libgcm/util/areas/SphereArea.hpp"
-#include "libgcm/util/areas/CylinderArea.hpp"
-
 #include "libgcm/util/forms/StepPulseForm.hpp"
+#include "libgcm/util/forms/AntiStepPulseForm.hpp"
+#include "libgcm/util/forms/LinearPulseForm.hpp"
+#include "libgcm/util/forms/SinusGaussForm.hpp"
+
 #include "libgcm/mesh/Mesh.hpp"
 #include "libgcm/Engine.hpp"
 #include "libgcm/Logging.hpp"
@@ -37,12 +39,17 @@
 #include "libgcm/rheology/decomposers/NumericalRheologyMatrixDecomposer.hpp"
 #include "libgcm/rheology/decomposers/AnalyticalRheologyMatrixDecomposer.hpp"
 #include "libgcm/rheology/correctors/IdealPlasticFlowCorrector.hpp"
+#include "libgcm/rheology/correctors/MaxwellViscosityCorrector.hpp"
+#include "libgcm/rheology/correctors/PiezoCorrector.hpp"
+#include "libgcm/rheology/correctors/FoightCorrector.hpp"
 #include "libgcm/rheology/Plasticity.hpp"
 #include "libgcm/rheology/Failure.hpp"
 
 #include "libgcm/linal/Matrix33.hpp"
 #include "libgcm/util/StressTensor.hpp"
 #include "libgcm/linal/RotationMatrix.hpp"
+#include "libgcm/calc/contact/AdhesionContactCalculator.hpp"
+#include "libgcm/calc/contact/SlidingContactCalculator.hpp"
 
 namespace ba = boost::algorithm;
 namespace bfs = boost::filesystem;
@@ -98,61 +105,6 @@ void launcher::Launcher::loadMaterialLibrary(std::string path)
     }
 }
 
-Area* launcher::Launcher::readArea(xml::Node areaNode)
-{
-    string areaType = areaNode["type"];
-    LOG_DEBUG("Material area: " << areaType);
-    
-    if (areaType == "box")
-        return readBoxArea(areaNode);
-    else if (areaType == "sphere")
-        return readSphereArea(areaNode);
-    else if (areaType == "cylinder")
-        return readCylinderArea(areaNode);
-    
-    LOG_ERROR("Unknown initial state area: " << areaType);
-    return NULL;
-}
-                
-Area* launcher::Launcher::readBoxArea(xml::Node areaNode)
-{
-    real minX = lexical_cast<real>(areaNode["minX"]);
-    real maxX = lexical_cast<real>(areaNode["maxX"]);
-    real minY = lexical_cast<real>(areaNode["minY"]);
-    real maxY = lexical_cast<real>(areaNode["maxY"]);
-    real minZ = lexical_cast<real>(areaNode["minZ"]);
-    real maxZ = lexical_cast<real>(areaNode["maxZ"]);
-    LOG_DEBUG("Box size: [" << minX << ", " << maxX << "] "
-            << "[" << minY << ", " << maxY << "] "
-            << "[" << minZ << ", " << maxZ << "]");
-    return new BoxArea(minX, maxX, minY, maxY, minZ, maxZ);
-}
-
-Area* launcher::Launcher::readSphereArea(xml::Node areaNode)
-{
-    real r = lexical_cast<real>(areaNode["r"]);
-    real x = lexical_cast<real>(areaNode["x"]);
-    real y = lexical_cast<real>(areaNode["y"]);
-    real z = lexical_cast<real>(areaNode["z"]);
-    LOG_DEBUG("Sphere R = " << r << ". Center: (" << x << ", " << y << ", " << z << ").");
-    return new SphereArea(r, x, y, z);
-}
-
-Area* launcher::Launcher::readCylinderArea(xml::Node areaNode)
-{
-    real r = lexical_cast<real>(areaNode["r"]);
-    real x1 = lexical_cast<real>(areaNode["x1"]);
-    real y1 = lexical_cast<real>(areaNode["y1"]);
-    real z1 = lexical_cast<real>(areaNode["z1"]);
-    real x2 = lexical_cast<real>(areaNode["x2"]);
-    real y2 = lexical_cast<real>(areaNode["y2"]);
-    real z2 = lexical_cast<real>(areaNode["z2"]);
-    LOG_DEBUG("Cylinder R = " << r << "." 
-            << " Center1: (" << x1 << ", " << y1 << ", " << z1 << ")."
-            << " Center2: (" << x2 << ", " << y2 << ", " << z2 << ").");
-    return new CylinderArea(r, x1, y1, z1, x2, y2, z2);
-}
-
 void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateGroup)
 {
     Engine& engine = Engine::getInstance();
@@ -174,6 +126,16 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
         int stepsPerSnap = lexical_cast<int>(taskNode["stepsPerSnap"]);
         engine.setNumberOfSnaps(numberOfSnaps);
         engine.setStepsPerSnap(stepsPerSnap);
+
+        double targetTime = lexical_cast<double>(taskNode.getAttributeByName("targetTime", "-1"));
+        if(targetTime > 0) {
+            engine.setTargetTime(targetTime);
+        }
+    }
+
+    NodeList loadPluginsList = rootNode.xpath("/task/system/loadPlugin");
+    for (auto& plugin: loadPluginsList){
+        engine.loadPlugin(plugin["name"]);
     }
 
     // reading system properties
@@ -192,10 +154,28 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
                 new ContactCondition(NULL, new StepPulseForm(-1, -1), engine.getContactCalculator(type) ) 
         );
         LOG_INFO("Default contact calculator set to: " + type);
-        if (type == "AdhesionContactDestroyCalculator")
+        if (type == "AdhesionContactDestroyCalculator" || type == "AdhesionNaiveContactDestroyCalculator")
         {
             real adhesionThreshold = lexical_cast<real>(defaultContactCalculator["adhesionThreshold"]);
             engine.getContactCondition(0)->setConditionParam(adhesionThreshold);
+        }
+		if (type == "ClosedFractureContactCalculator")
+        {
+			NodeList areaNodes = defaultContactCalculator.getChildrenByName("area");
+			if (areaNodes.size() != 1)
+				THROW_INVALID_INPUT("Exactly one area element can be provided for ClosedFractureCalculator");
+			Area* area = readArea(areaNodes[0]);
+			(static_cast<gcm::ClosedFractureContactCalculator*>
+				(engine.getContactCalculator(type)))->setFracArea(area);
+        }
+		if (type == "OpenFractureContactCalculator")
+        {
+			NodeList areaNodes = defaultContactCalculator.getChildrenByName("area");
+			if (areaNodes.size() != 1)
+				THROW_INVALID_INPUT("Exactly one area element can be provided for ClosedFractureCalculator");
+			Area* area = readArea(areaNodes[0]);
+			(static_cast<gcm::OpenFractureContactCalculator*>
+				(engine.getContactCalculator(type)))->setFracArea(area);
         }
     }
     
@@ -291,21 +271,37 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
     {
         xml::Node meshMovement = meshMovementList.front();
         string meshMovementType = meshMovement["type"];
-        if( meshMovementType == "none" )
+        if( meshMovementType == "none" || meshMovementType == "false" )
         {
             engine.setMeshesMovable(false);
+        }
+        else if( meshMovementType == "true" )
+        {
+            engine.setMeshesMovable(true);
         }
     }
     
     NodeList timeStepList = rootNode.xpath("/task/system/timeStep");
     if( timeStepList.size() > 1 )
         THROW_INVALID_INPUT("Config file can contain only one <timeStepList/> element");
+
     if( timeStepList.size() == 1 )
     {
         xml::Node timeStep = timeStepList.front();
-        real value = lexical_cast<real>(timeStep["multiplier"]);
-        engine.setTimeStepMultiplier(value);
-        LOG_INFO("Using time step multiplier: " << value);
+
+        if (timeStep.getAttributeByName("multiplier", "NOPE") != "NOPE")
+        {
+            real value = lexical_cast<real>(timeStep["multiplier"]);
+            engine.setTimeStepMultiplier(value);
+            LOG_INFO("Using time step multiplier: " << value);
+        }
+
+        if (timeStep.getAttributeByName("fixed", "NOPE") != "NOPE")
+        {
+            real value = lexical_cast<real>(timeStep["fixed"]);
+            engine.setTimeStep(value);
+            LOG_INFO("Using time step: " << value);
+        }
     }
     
     NodeList plasticityTypeList = rootNode.xpath("/task/system/plasticity");
@@ -338,6 +334,20 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
 
     LOG_INFO("Using matrix decomposition: " << matrixDecompositionImplementation);
 
+    try {
+        string mlpath = ffls.lookupFolder("materials");
+        loadMaterialLibrary(mlpath);
+    } catch (...) {
+        LOG_INFO("Can not find materials library, using only materials defined in task file");
+    }
+
+    string prefix = "";
+    NodeList prefixNodeList = rootNode.xpath("/task/system/prefix");
+    if( prefixNodeList.size() == 1 )
+    {
+        prefix = prefixNodeList.front()["front"];
+    }
+
     loadMaterialLibrary("materials");
     
     // reading materials
@@ -352,7 +362,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
     // prepare basic bodies parameters
     for(auto& bodyNode: bodyNodes)
     {
-        string id = bodyNode.getAttributes()["id"];
+        string id = prefix + bodyNode.getAttributes()["id"];
         LOG_DEBUG("Loading body '" << id << "'");
         // create body instance
         Body* body = new Body(id);
@@ -387,8 +397,10 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
                 Vtu2MeshLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
             else if (type == Vtu2MeshZoneLoader::MESH_TYPE)
                 Vtu2MeshZoneLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
-            else if (type == CubicMeshLoader::MESH_TYPE)
-                CubicMeshLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
+            else if (type == BasicCubicMeshLoader::MESH_TYPE)
+                BasicCubicMeshLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
+            else if (type == RectangularCutCubicMeshLoader::MESH_TYPE)
+                RectangularCutCubicMeshLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
             else if (type == MarkeredMeshGeoLoader::MESH_TYPE)
                 MarkeredMeshGeoLoader::getInstance().preLoadMesh(meshNode, localScene, slicingDirection, numberOfNodes);
             else
@@ -426,7 +438,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
             engine.getDispatcher()->addBodySlicingDirection(id, slicingDirection);
             engine.getDispatcher()->addBodyNodesNumber(id, numberOfNodes);
 
-            if( isinf(globalScene.maxX) )
+            if( std::isinf(globalScene.maxX) )
             {
                 globalScene = localScene;
             }
@@ -460,7 +472,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
     // read meshes for all bodies
     for(auto& bodyNode: bodyNodes)
     {
-        string id = bodyNode.getAttributes()["id"];
+        string id = prefix + bodyNode.getAttributes()["id"];
         LOG_DEBUG("Loading meshes for body '" << id << "'");
         // get body instance
         Body* body = engine.getBodyById(id);
@@ -487,11 +499,6 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
                 //real scaleX = lexical_cast<real>(transformNode["scaleX"]);
                 //real scaleY = lexical_cast<real>(transformNode["scaleY"]);
                 //real scaleZ = lexical_cast<real>(transformNode["scaleZ"]);
-                
-                // !!!!!!!!!!!!!!!!!!!!!!!!
-                // Здесь и в диспатчере надо что-то сделать
-                // по поводу растяжения, насколько я понимаю?
-                //
             }
         }
         engine.getDispatcher()->setTransferVector(dX, dY, dZ, id);
@@ -516,14 +523,17 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
                 mesh = Vtu2MeshLoader::getInstance().load(meshNode, body);
             else if (type == Vtu2MeshZoneLoader::MESH_TYPE)
                 mesh = Vtu2MeshZoneLoader::getInstance().load(meshNode, body);
-            else if (type == CubicMeshLoader::MESH_TYPE)
-                mesh = CubicMeshLoader::getInstance().load(meshNode, body);
+            else if (type == BasicCubicMeshLoader::MESH_TYPE)
+                mesh = BasicCubicMeshLoader::getInstance().load(meshNode, body);
+            else if (type == RectangularCutCubicMeshLoader::MESH_TYPE)
+                mesh = RectangularCutCubicMeshLoader::getInstance().load(meshNode, body);
             else if (type == MarkeredMeshGeoLoader::MESH_TYPE)
                 mesh = MarkeredMeshGeoLoader::getInstance().load(meshNode, body);            
 	    LOG_INFO("Loaded mesh for body '" << id << "', started attaching to body");
             // attach mesh to body
             body->attachMesh(mesh);
             mesh->setBodyNum( engine.getBodyNum(id) );
+            mesh->setId(id);
             LOG_INFO("Mesh '" << mesh->getId() << "' of type '" <<  type << "' created. "
                         << "Number of nodes: " << mesh->getNodesNumber() << ".");
         }
@@ -573,21 +583,47 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
             NodeList areaNodes = matNode.getChildrenByName("area");
             int matId = engine.getMaterialIndex(id);
             usedMaterialsIds.push_back(matId);
-            
-            if (areaNodes.size() == 0)
+    
+            if (id == "reflective")
             {
-                mesh->setRheology( matId );
-            }
-            else if (areaNodes.size() == 1)
-            {
-                Area* matArea = readArea(areaNodes.front());
-                if(matArea == NULL)
-                    THROW_INVALID_INPUT("Can not read area");
-                mesh->setRheology( matId, matArea );
+                auto bc = engine.addBorderCondition(
+                    new BorderCondition(NULL, new StepPulseForm(0, 10e10), engine.getBorderCalculator("FreeBorderCalculator") ) 
+                );
+                real from = lexical_cast<real>(matNode["from"]);
+                real to = lexical_cast<real>(matNode["to"]);
+                if (areaNodes.size() == 0)
+                {
+                    mesh->setRheologyReflective( matId, from, to, bc );
+                }
+                else if (areaNodes.size() == 1)
+                {
+                    Area* matArea = readArea(areaNodes.front());
+                    if(matArea == NULL)
+                        THROW_INVALID_INPUT("Can not read area");
+                    mesh->setRheologyReflective( matId, matArea, from, to, bc);
+                }
+                else
+                {
+                    THROW_INVALID_INPUT("Only one or zero area elements are allowed for material");
+                }
             }
             else
             {
-                THROW_INVALID_INPUT("Only one or zero area elements are allowed for material");
+                if (areaNodes.size() == 0)
+                {
+                    mesh->setRheology( matId );
+                }
+                else if (areaNodes.size() == 1)
+                {
+                    Area* matArea = readArea(areaNodes.front());
+                    if(matArea == NULL)
+                        THROW_INVALID_INPUT("Can not read area");
+                    mesh->setRheology( matId, matArea );
+                }
+                else
+                {
+                    THROW_INVALID_INPUT("Only one or zero area elements are allowed for material");
+                }
             }
         }
         LOG_DEBUG("Body '" << id << "' loaded");
@@ -702,6 +738,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
     for(auto& borderConditionNode: borderConditionNodes)
     {
         string calculator = borderConditionNode["calculator"];
+        unsigned int conditionId = -1;
         if( engine.getBorderCalculator(calculator) == NULL )
         {
             THROW_INVALID_INPUT("Unknown border calculator requested: " + calculator);
@@ -709,19 +746,51 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
         
         // FIXME_ASAP: calculators became statefull
         engine.getBorderCalculator(calculator)->setParameters( borderConditionNode );
+
+        if (borderConditionNode.getAttributeByName("type", "false") == "false") 
+        {
+            float startTime = lexical_cast<real>(borderConditionNode.getAttributeByName("startTime", "-1"));
+            float duration = lexical_cast<real>(borderConditionNode.getAttributeByName("duration", "-1"));
         
-        float startTime = lexical_cast<real>(borderConditionNode.getAttributeByName("startTime", "-1"));
-        float duration = lexical_cast<real>(borderConditionNode.getAttributeByName("duration", "-1"));
-        
-        unsigned int conditionId = engine.addBorderCondition(
+            conditionId = engine.addBorderCondition(
                 new BorderCondition(NULL, new StepPulseForm(startTime, duration), engine.getBorderCalculator(calculator) ) 
-        );
-        LOG_INFO("Border condition created with calculator: " + calculator);
-        
+            );
+            LOG_INFO("Border condition (common) created with calculator: " + calculator);
+        }
+        else if (borderConditionNode.getAttributeByName("type", "false") == "antistep")
+        {
+            float startTime = lexical_cast<real>(borderConditionNode.getAttributeByName("startTime", "-1"));
+            float duration = lexical_cast<real>(borderConditionNode.getAttributeByName("duration", "-1"));
+
+            conditionId = engine.addBorderCondition(
+                    new BorderCondition(NULL, new AntiStepPulseForm(startTime, duration), engine.getBorderCalculator(calculator) )
+            );
+            LOG_INFO("Border condition (common) created with calculator: " + calculator);
+        }
+        else if (borderConditionNode.getAttributeByName("type", "false") == "linear")
+        {
+            float startTime = lexical_cast<real>(borderConditionNode.getAttributeByName("startTime", "-1"));
+            float duration = lexical_cast<real>(borderConditionNode.getAttributeByName("duration", "-1"));
+
+            conditionId = engine.addBorderCondition(
+                    new BorderCondition(NULL, new LinearPulseForm(startTime, duration), engine.getBorderCalculator(calculator) )
+            );
+            LOG_INFO("Border condition (common) created with calculator: " + calculator);
+        }
+        else if (borderConditionNode.getAttributeByName("type", "false") == "sinus_gauss")
+        {
+            float omega = lexical_cast<real>(borderConditionNode.getAttributeByName("omega", "0"));
+            float tau = lexical_cast<real>(borderConditionNode.getAttributeByName("tau", "0"));
+            float startTime = lexical_cast<real>(borderConditionNode.getAttributeByName("startTime", "0"));
+
+            conditionId = engine.addBorderCondition(
+                new BorderCondition(NULL, new SinusGaussForm(omega, tau, startTime), engine.getBorderCalculator(calculator) )
+            );
+            LOG_INFO("Border condition (SinusGauss) created with calculator: " + calculator);
+        }
         NodeList areaNodes = borderConditionNode.getChildrenByName("area");
         if (areaNodes.size() == 0)
             THROW_INVALID_INPUT("Area should be specified for border condition");
-        
         for(auto& areaNode: areaNodes)
         {
             Area* conditionArea = readArea(areaNode);
@@ -733,6 +802,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
                 engine.getBody(i)->setBorderCondition(conditionArea, conditionId);
             }
         }
+    
     }
     
     NodeList contactConditionNodes = rootNode.xpath("/task/contactCondition");
@@ -750,7 +820,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
         unsigned int conditionId = engine.addContactCondition(
                 new ContactCondition(NULL, new StepPulseForm(startTime, duration), engine.getContactCalculator(calculator) ) 
         );
-        if (calculator == "AdhesionContactDestroyCalculator")
+        if (calculator == "AdhesionContactDestroyCalculator" || calculator == "AdhesionNaiveContactDestroyCalculator")
         {
             real adhesionThreshold = lexical_cast<real>(contactConditionNode["adhesionThreshold"]);
             engine.getContactCondition(conditionId)->setConditionParam(adhesionThreshold);
@@ -795,7 +865,7 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
         {
             if(materialUsedInTask)
             {
-                LOG_INFO("Using \"" << plasticityType << "\" plasticity model " 
+                LOG_INFO("Using \"" << plasticityType << "\" viscosity/plasticity model "
                         << "and \""  + failureMode + "\" failure mode "
                         << "for isotropic material \"" << material->getName() << "\".");
                 if( !plasticityPropsPresent )
@@ -805,6 +875,28 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
             if (plasticityType == PLASTICITY_TYPE_NONE)
             {
                 corrector = nullptr;
+                setter = makeSetterPtr<IsotropicRheologyMatrixSetter>();
+                decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
+            }
+            else if (plasticityType == PLASTICITY_TYPE_PIEZO)
+            {
+                corrector = std::make_shared<PiezoCorrector>(props[PLASTICITY_TYPE_PIEZO][PLASTICITY_PROP_PIEZO_FX], 
+                                                        props[PLASTICITY_TYPE_PIEZO][PLASTICITY_PROP_PIEZO_FY], 
+                                                        props[PLASTICITY_TYPE_PIEZO][PLASTICITY_PROP_PIEZO_FZ],
+                                                        props[PLASTICITY_TYPE_PIEZO][PLASTICITY_PROP_PIEZO_START],
+                                                        props[PLASTICITY_TYPE_PIEZO][PLASTICITY_PROP_PIEZO_DURATION]);
+                setter = makeSetterPtr<IsotropicRheologyMatrixSetter>();
+                decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
+            }
+            else if (plasticityType == PLASTICITY_TYPE_MAXWELL)
+            {
+                corrector = makeCorrectorPtr<MaxwellViscosityCorrector>();
+                setter = makeSetterPtr<IsotropicRheologyMatrixSetter>();
+                decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
+            }
+            else if (plasticityType == PLASTICITY_TYPE_FOIGHT)
+            {
+                corrector = makeCorrectorPtr<FoightCorrector>();
                 setter = makeSetterPtr<IsotropicRheologyMatrixSetter>();
                 decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
             }
@@ -830,13 +922,13 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
             
             if (failureMode == FAILURE_MODE_DISCRETE)
             {
-                corrector = nullptr;
+                //corrector = nullptr;
                 setter = makeSetterPtr<IsotropicRheologyMatrixSetter>();
                 decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
             }
             else if (failureMode == FAILURE_MODE_CONTINUAL)
             {
-                corrector = nullptr;
+                //corrector = nullptr;
                 setter = makeSetterPtr<IsotropicDamagedRheologyMatrixSetter>();
                 decomposer = makeDecomposerPtr<IsotropicRheologyMatrixDecomposer>();
             }
@@ -882,6 +974,11 @@ void launcher::Launcher::loadSceneFromFile(string fileName, string initialStateG
             return matrices[node.getMaterialId()];
         }
     );
+
+    LOG_DEBUG("Running plugin-specific initializations");
+
+    for (auto plugin: engine.getPlugins())
+        plugin ->parseTask(doc);
 
     LOG_DEBUG("Scene loaded");
 }

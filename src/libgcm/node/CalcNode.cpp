@@ -5,6 +5,7 @@ using std::copy;
 
 CalcNode::CalcNode() : CalcNode(-1)
 {
+	contactDirection = 0;
 }
 
 CalcNode::CalcNode(int num) : CalcNode(num, vector3r())
@@ -15,6 +16,7 @@ CalcNode::CalcNode(int num, const vector3r& coords) : ICalcNode(num, coords)
 {
     bodyId = -1;
     memset(values, 0, VALUES_NUMBER * sizeof (real));
+    e[0] = e[1] = e[2] = 0;
     rho = 0;
     materialId = 0;
     publicFlags.flags = 0;
@@ -23,6 +25,7 @@ CalcNode::CalcNode(int num, const vector3r& coords) : ICalcNode(num, coords)
     // Border condition '1' is 'default' one, since '0' is reserved for 'failsafe' one
     borderConditionId = 1;
     contactConditionId = 0;
+	contactDirection = 0;
     crackDirection[0] = crackDirection[1] = crackDirection[2] = 0.0;
     damageMeasure = 0.0;
 }
@@ -38,6 +41,9 @@ CalcNode& CalcNode::operator=(const CalcNode &src)
 
     coords = src.coords;
     copy(src.values, src.values + VALUES_NUMBER, values);
+    e[0] = src.e[0];
+    e[1] = src.e[1];
+    e[2] = src.e[2];
     crackDirection = src.crackDirection;
     damageMeasure = src.damageMeasure;
 
@@ -54,6 +60,13 @@ CalcNode& CalcNode::operator=(const CalcNode &src)
     rheologyMatrix = src.rheologyMatrix;
 
     return *this;
+}
+
+bool CalcNode::operator==(const CalcNode &src) const
+{
+	return ( fabs(coords[0] == src.coords[0])
+				&& coords[1] == src.coords[1]
+				&& coords[2] == src.coords[2] );
 }
 
 CalcNode::~CalcNode()
